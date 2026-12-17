@@ -12,7 +12,7 @@ import "list"
 // serving as a centralized reference for known attack methods and exploitation pathways that may be relevant to a particular domain, framework, or security model.
 
 #VectorCatalog: {
-	#Catalog
+	#Catalog...
 	metadata: type: "VectorCatalog"
 
 	// vectors is a list of attack vectors documented in this catalog
@@ -21,15 +21,19 @@ import "list"
 	// when vectors are listed, groups is required, vector ids must be unique, each vector's group must be a declared group id, and when metadata.applicability-groups is set, each vector's applicability must name declared applicability groups
 	if vectors != _|_ {
 		_uniqueVectorIds: {for i, v in vectors {(v.id): "vectors[\(i)]"}}
-		groups: [#Group, ...#Group]
-		let _validGroupIds = [for g in groups {g.id}]
+		groups:           [#Group, ...#Group]
+		let _validGroupIds = [for g in groups {
+			g.id
+		}]
 
 		// Unify the valid ID list with a list.Contains constraint to require each entry's value exists
 		for i, v in vectors {
 			_groupValidation: "\(i)": _validGroupIds & list.Contains(v.group)
 		}
 		if metadata."applicability-groups" != _|_ {
-			let _validApplicabilityIds = [for ag in metadata."applicability-groups" {ag.id}]
+			let _validApplicabilityIds = [for ag in metadata."applicability-groups" {
+				ag.id
+			}]
 			for i, v in vectors if v.applicability != _|_ {
 				for j, a in v.applicability {
 					_applicabilityValidation: "\(i)-\(j)": _validApplicabilityIds & list.Contains(a)

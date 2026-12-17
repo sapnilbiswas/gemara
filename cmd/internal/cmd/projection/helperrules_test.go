@@ -436,6 +436,40 @@ package p
 	requireNoRules(t, src, "B")
 }
 
+// A field declaring both `[#B, ...#B]` and `[#_BStrict, ...#_BStrict]` is
+// always strict, even when encoding/openapi collapses the conjunction to `$ref: #/components/schemas/B`.
+func TestHelperRulesPairedBaseAndStrict(t *testing.T) {
+	src := `@gemara(status="stable")
+
+package p
+
+#T: {id: string}
+#K: "x" | "y"
+#B: {k: #K, f?: #T}
+#_BStrict: {
+	@go(-)
+} & #B & {
+	k: #K
+	if k != "x" { f: #T }
+}
+#Doc: {
+	items?: [#B, ...#B]
+	items?: [#_BStrict, ...#_BStrict]
+}
+`
+	if skipped := skippedRules(t, src); len(skipped) != 0 {
+		t.Fatalf("skipped = %q, want paired strict helper rule to project", skipped)
+	}
+	doc, err := convertSource(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := doc.Components.Schemas["Doc"].Value.Properties["items"].Value.Items
+	if items == nil || items.Value == nil || len(items.Value.AllOf) != 1 || items.Value.AllOf[0].Ref != "#/components/schemas/B" {
+		t.Fatalf("Doc.items.items = %+v, want allOf wrapping #/components/schemas/B", items)
+	}
+}
+
 // The repository's bad fixtures for the three strict helpers must now be
 // rejected by the generated document too, and only for the rule's field. The
 // entry that breaks the rule is rejected on its own as well, by its base
@@ -547,7 +581,7 @@ func skippedRules(t *testing.T, src string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	skipped, err := applyHelperRulesTyped(raw, info.HelperRules, v)
+	skipped, err := applyHelperRulesTyped(raw, info, v)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +638,7 @@ func writeSourceModule(t *testing.T, src string) string {
 	if err := os.MkdirAll(filepath.Join(dir, "cue.mod"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	module := "module: \"example.com/p@v0\"\nlanguage: version: \"v0.15.1\"\n"
+	module := "module: \"example.com/p@v0\"\nlanguage: version: \"v0.18.0\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "cue.mod", "module.cue"), []byte(module), 0o644); err != nil {
 		t.Fatal(err)
 	}

@@ -50,14 +50,30 @@ func TestPrepareStripsComprehensions(t *testing.T) {
 func TestPrepareUnwrapsAliasLabels(t *testing.T) {
 	got, _ := mustPrepare(t, `package p
 #Metadata: {
-	MR="mapping-references"?: [string, ...string]
+	"mapping-references"~(MR)?: [string, ...string]
 }
 `)
-	if strings.Contains(got, "MR=") {
+	if strings.Contains(got, "~(MR)") || strings.Contains(got, "MR") {
 		t.Errorf("alias survived:\n%s", got)
 	}
 	if !strings.Contains(got, `"mapping-references"?:`) {
 		t.Errorf("underlying label lost:\n%s", got)
+	}
+}
+
+func TestPrepareUnwrapsExplicitOpenSpreads(t *testing.T) {
+	got, _ := mustPrepare(t, `package p
+#Base: {id: string}
+#Actor: {
+	#Base...
+	name: string
+}
+`)
+	if strings.Contains(got, "#Base...") {
+		t.Errorf("explicitopen spread survived:\n%s", got)
+	}
+	if !strings.Contains(got, "#Base") {
+		t.Errorf("embedded definition lost:\n%s", got)
 	}
 }
 
@@ -102,7 +118,7 @@ func TestPrepareOutputBuilds(t *testing.T) {
 import "list"
 
 #Metadata: {
-	MR="mapping-references"?: [string, ...string]
+	"mapping-references"~(MR)?: [string, ...string]
 	if MR != _|_ {
 		_n: list.MinItems(1)
 	}

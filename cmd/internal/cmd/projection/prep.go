@@ -65,6 +65,20 @@ type prepInfo struct {
 	// '#'. Post attaches each rule to the base schema the helper extends, which
 	// every use of the helper is collapsed onto.
 	HelperRules map[string][]helperRule
+
+	// DefUses records groups of definition references declared together on the
+	// same CUE field or standalone declaration, so helper-rule projection can
+	// tell paired `[#Base, ...#Base]` + `[#_Strict, ...#_Strict]` uses apart
+	// from unpaired direct uses of `#Base` even when encoding/openapi folds
+	// paired conjunctions into a single `$ref`.
+	DefUses []defUseGroup
+}
+
+type defUseGroup struct {
+	owner     string
+	defs      []string
+	isList    bool
+	isTopConj bool
 }
 
 // droppedConditional is a cross-field conditional stripComprehensions removed,
@@ -103,7 +117,7 @@ func prepare(f *ast.File) (*prepInfo, error) {
 			// their shape allows, so Post can restore them.
 			n.Elts = stripComprehensions(n.Elts, info, hiddenHelperName(c), owner, valueOfFieldDoc(c))
 		case *ast.Field:
-			// CUE CONVERTER WORKAROUND: X="name": the alias exists to be read by the comprehensions
+			// CUE CONVERTER WORKAROUND: X="name": or "name"~(X): the alias exists to be read by the comprehensions
 			// just removed. CUE rejects an unreferenced alias, so unwrap it
 			// and keep the real label. This is also the fix gemara#473 asks
 			// for: the walker returned "" for an *ast.Alias label and
@@ -113,6 +127,7 @@ func prepare(f *ast.File) (*prepInfo, error) {
 					n.Label = lbl
 				}
 			}
+			n.Alias = nil
 		case *ast.Ident:
 			// A reference to another field of the same definition ties the
 			// two values together, which OpenAPI cannot express. Record it so
@@ -172,11 +187,22 @@ func prepare(f *ast.File) (*prepInfo, error) {
 			}
 		}
 		return true
-	}, nil)
+	}, func(c astutil.Cursor) bool {
+		// CUE CONVERTER WORKAROUND: CUE v0.18's explicitopen adds `...` to
+		// embedded definitions (`#Entity...`), which causes encoding/openapi to
+		// inline the embedded fields instead of emitting `allOf: [$ref]`.
+		// Unwrap `...` here; loadPrepared re-parses the prepared AST with
+		// v0.15.1 semantics so embeddings compile without closing structs.
+		if post, ok := c.Node().(*ast.PostfixExpr); ok && post.Op == token.ELLIPSIS {
+			c.Replace(post.X)
+		}
+		return true
+	})
 	if err != nil {
 		return nil, err
 	}
 	pruneImports(f)
+	info.DefUses = collectDefUses(f)
 
 	return info, nil
 }
@@ -451,4 +477,141 @@ func declaresFormat(def *ast.Field) bool {
 		}
 	}
 	return false
+}
+
+// collectDefUses records groups of `#Def` references per struct field and
+// standalone declaration across f. Multiple declarations for the same field
+// inside a single struct literal (such as `[#Evidence, ...#Evidence]` paired
+// with `[#_EvidenceStrict, ...#_EvidenceStrict]`) share one group.
+func collectDefUses(f *ast.File) []defUseGroup {
+	var groups []defUseGroup
+	for _, d := range f.Decls {
+		fld, ok := d.(*ast.Field)
+		if !ok {
+			continue
+		}
+		id, ok := fld.Label.(*ast.Ident)
+		if !ok || !strings.HasPrefix(id.Name, "#") {
+			continue
+		}
+		owner := strings.TrimPrefix(id.Name, "#")
+		walkDefExpr(fld.Value, owner, true, &groups)
+	}
+	return groups
+}
+
+func walkDefExpr(e ast.Expr, owner string, isTopConj bool, groups *[]defUseGroup) {
+	if e == nil {
+		return
+	}
+	switch v := e.(type) {
+	case *ast.BinaryExpr:
+		nextTop := isTopConj && v.Op == token.AND
+		walkDefExpr(v.X, owner, nextTop, groups)
+		walkDefExpr(v.Y, owner, nextTop, groups)
+	case *ast.ParenExpr:
+		walkDefExpr(v.X, owner, isTopConj, groups)
+	case *ast.PostfixExpr:
+		walkDefExpr(v.X, owner, isTopConj, groups)
+	case *ast.Ident:
+		if strings.HasPrefix(v.Name, "#") {
+			*groups = append(*groups, defUseGroup{
+				owner:     owner,
+				defs:      []string{strings.TrimPrefix(v.Name, "#")},
+				isTopConj: isTopConj,
+			})
+		}
+	case *ast.ListLit:
+		defs, _ := collectShallowDefRefs(v)
+		if len(defs) > 0 {
+			*groups = append(*groups, defUseGroup{
+				owner:     owner,
+				defs:      defs,
+				isList:    true,
+				isTopConj: isTopConj,
+			})
+		}
+		for _, elem := range v.Elts {
+			walkNestedStructs(elem, owner, groups)
+		}
+	case *ast.StructLit:
+		collectStructDefUses(v, owner, isTopConj, groups)
+	default:
+		walkNestedStructs(e, owner, groups)
+	}
+}
+
+func collectStructDefUses(s *ast.StructLit, owner string, isTopConj bool, groups *[]defUseGroup) {
+	type fieldGroup struct {
+		defs   []string
+		isList bool
+	}
+	byField := map[string]*fieldGroup{}
+	var order []string
+	for _, elt := range s.Elts {
+		switch item := elt.(type) {
+		case *ast.EmbedDecl:
+			walkDefExpr(item.Expr, owner, isTopConj, groups)
+		case *ast.Field:
+			name, _, err := ast.LabelName(item.Label)
+			if err != nil || strings.HasPrefix(name, "#") {
+				walkNestedStructs(item.Value, owner, groups)
+				continue
+			}
+			defs, isList := collectShallowDefRefs(item.Value)
+			if len(defs) > 0 {
+				fg := byField[name]
+				if fg == nil {
+					fg = &fieldGroup{}
+					byField[name] = fg
+					order = append(order, name)
+				}
+				fg.defs = append(fg.defs, defs...)
+				fg.isList = fg.isList || isList
+			}
+			walkNestedStructs(item.Value, owner, groups)
+		}
+	}
+	for _, name := range order {
+		fg := byField[name]
+		*groups = append(*groups, defUseGroup{
+			owner:  owner,
+			defs:   fg.defs,
+			isList: fg.isList,
+		})
+	}
+}
+
+// collectShallowDefRefs collects `#Def` identifiers reachable in e without
+// descending into nested *ast.StructLit nodes (which record their own fields).
+func collectShallowDefRefs(e ast.Expr) (defs []string, isList bool) {
+	ast.Walk(e, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.StructLit:
+			return false
+		case *ast.ListLit:
+			isList = true
+		case *ast.Ident:
+			if strings.HasPrefix(x.Name, "#") {
+				defs = append(defs, strings.TrimPrefix(x.Name, "#"))
+			}
+		}
+		return true
+	}, nil)
+	return defs, isList
+}
+
+// walkNestedStructs descends into non-struct expressions to analyze any nested
+// *ast.StructLit nodes they contain.
+func walkNestedStructs(e ast.Expr, owner string, groups *[]defUseGroup) {
+	if e == nil {
+		return
+	}
+	ast.Walk(e, func(n ast.Node) bool {
+		if s, ok := n.(*ast.StructLit); ok {
+			collectStructDefUses(s, owner, false, groups)
+			return false
+		}
+		return true
+	}, nil)
 }

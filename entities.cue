@@ -34,7 +34,7 @@ import "list"
 
 // Actor represents an entity (human, group, or tool) that performs actions in evaluations or participates as a stakeholder
 #Actor: {
-	#Entity
+	#Entity...
 
 	// contact is contact information for the actor
 	contact?: #Contact @go(Contact)
@@ -42,7 +42,7 @@ import "list"
 
 // Resource represents an entity that exists in the system and can be evaluated
 #Resource: {
-	#Entity
+	#Entity...
 
 	// environment describes where the resource exists (e.g., production, staging, development, specific region)
 	environment?: string @go(Environment)
@@ -131,8 +131,12 @@ import "list"
 
 	// every role and party referenced in an assignment must be declared in stakeholders.roles and stakeholders.parties
 	if assignments != _|_ && roles != _|_ && parties != _|_ {
-		let _validRoleIds = [for r in roles {r.id}]
-		let _validPartyIds = [for p in parties {p.id}]
+		let _validRoleIds = [for r in roles {
+			r.id
+		}]
+		let _validPartyIds = [for p in parties {
+			p.id
+		}]
 
 		for i, a in assignments {
 			_roleValidation: "\(i)": _validRoleIds & list.Contains(a."role-id")
